@@ -1,0 +1,61 @@
+{
+  "name": "pdf-office-document-engine",
+  "version": "1.0.0",
+  "description": "Client-side TypeScript document conversion engine: spatial X/Y PDF table clustering, PDF ↔ DOCX / XLSX / PPTX / JPG OpenXML synthesizers, and Print-Shield HTML-to-PDF utilities.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test tests/index.test.mjs"
+  },
+  "keywords": [
+    "pdf",
+    "docx",
+    "xlsx",
+    "pptx",
+    "openxml",
+    "pdf-converter",
+    "table-extraction",
+    "client-side",
+    "typescript"
+  ],
+  "author": "Sergiu Golub",
+  "license": "MIT",
+  "homepage": "https://www.toolsmetrics.com/pdf-converter",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sergiuG19/pdf-office-document-engine.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sergiuG19/pdf-office-document-engine/issues"
+  },
+  "dependencies": {
+    "jszip": "^3.10.2",
+    "xlsx": "^0.18.5"
+  },
+  "optionalDependencies": {
+    "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.7"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
