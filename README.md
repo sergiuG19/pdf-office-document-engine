@@ -49,6 +49,14 @@ console.log({ xlsxSize: xlsxBlob.size, rows: previewGrid.length, docxSize: docxB
 
 *(Note: Optional TrueType Unicode jsPDF helpers `convertWordBlocksToUnicodePdfBlob` and `convertExcelSheetsToUnicodePdfBlob` dynamically load `jspdf` / `jspdf-autotable` and expect `roboto-regular.txt` / `roboto-bold.txt` base64 font assets when used.)*
 
+## Independent Benchmark (EvalMatch)
+
+`pdf-office-document-engine` v1.0.0 (`yTolerance = 3.5`, `xColumnTolerance = 18` on top of `pdfjs-dist`) was independently benchmarked by [EvalMatch](https://evalmatch.com/solvers/npm-pdf-office-document-engine) in the **Text-Only (No OCR)** category:
+
+- **Digital PDFs passed:** **6/7** core digital PDFs + **1/1** digital Brazilian DANFE invoice (**7/8 digital PDFs**, emitting structured Markdown table rows)
+- **Latency:** **5.8 ms** overall p50 / **14.8 ms** cleared digital median (`1.6 ms` on dense quarterly KPI tables, `4.5 ms` on DANFE invoice, `13.5 ms` on 2-column arXiv paper, `16.0 ms` on IRS Form 1040, `32.5 ms` on FDA clinical label)
+- **Full results & comparison:** [Solver page](https://evalmatch.com/solvers/npm-pdf-office-document-engine) · [Head-to-head vs `pdfjs-dist`](https://evalmatch.com/compare/pdf-office-document-engine-vs-pdfjs-dist)
+
 ## Development
 
 ```bash
