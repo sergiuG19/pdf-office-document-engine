@@ -96,8 +96,18 @@ describe('pdf-office-document-engine core suite', () => {
     assert.ok(roundTrip.includes('Änderungen gemäß Hinzugefügt Layout-Stabilität veröffentlichen'));
 
     const utf8Csv = new TextEncoder().encode('Kategorie,Änderung,Balanță\nPrüfung,Hinzugefügt,Încasări și Plăți');
-    const sheets = parseExcelWorkbook(utf8Csv);
+    const sheets = await parseExcelWorkbook(utf8Csv);
     assert.equal(sheets[0].rows[0][2], 'Balanță');
+
+    // Verify native zero-CVE .xlsx round-trip
+    const xlsxBytes = new Uint8Array(await (await convertPdfPagesToExcelBlob(pagesRows, {
+      mergeIntoSingleSheet: false,
+      outputFormat: 'xlsx',
+      xColumnTolerance: 18,
+    })).blob.arrayBuffer());
+    const parsedXlsxSheets = await parseExcelWorkbook(xlsxBytes);
+    assert.equal(parsedXlsxSheets.length, 3);
+    assert.equal(parsedXlsxSheets[0].sheetName, 'Page_1');
   });
 
   test('auto-switches wide Excel sheets to Landscape PDF', () => {

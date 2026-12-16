@@ -1,5 +1,10 @@
 import JSZip from 'jszip';
-import * as XLSX from 'xlsx';
+import {
+  matrixToCsvString,
+  parseXlsxOrCsvBuffer,
+  writeXlsxBuffer,
+  type SpreadsheetSheetInput,
+} from './xlsxCodec.js';
 
 // ══════════════════════════════════════════════════════════════════════════════
 // TYPES & INTERFACES — 9-IN-1 OMNI-DIRECTIONAL PDF & OFFICE CONVERSION ENGINE
@@ -273,8 +278,29 @@ export function clusterPositionedItemsIntoRows(
 /**
  * Extracts and spatially clusters text items from a `pdfjs-dist` PDFPageProxy object.
  */
+/**
+ * Minimal structural interface matching a pdfjs-dist `PDFPageProxy` instance.
+ * Compatible with `pdfjs-dist` v4 / v5 / v6 without requiring a hard compile-time dependency.
+ */
+export interface PdfPageProxyLike {
+  getViewport(params: { scale: number }): { width: number; height: number };
+  getTextContent(): Promise<{
+    items: Array<{
+      str?: string;
+      transform?: number[];
+      width?: number;
+      height?: number;
+      fontName?: string;
+    }>;
+  }>;
+  render?(params: {
+    canvasContext: CanvasRenderingContext2D;
+    viewport: { width: number; height: number };
+  }): { promise: Promise<void> };
+}
+
 export async function extractSpatialRowsFromPdfPage(
-  pdfPage: any,
+  pdfPage: PdfPageProxyLike,
   yTolerance: number = 3.5
 ): Promise<ReconstructedRow[]> {
   const textContent = await pdfPage.getTextContent();
@@ -462,7 +488,7 @@ export function alignRowsIntoColumns(
 
   if (xAnchors.length === 0) return [];
 
-  return rows.map((r) => {
+  const rawMatrix = rows.map((r) => {
     const alignedRow = new Array<string>(xAnchors.length).fill('');
     for (const cell of r.cells) {
       let bestColIdx = 0;
@@ -480,6 +506,18 @@ export function alignRowsIntoColumns(
     }
     return alignedRow;
   });
+
+  // Drop columns that are completely empty across all rows
+  const nonEmptyColIndices: number[] = [];
+  for (let col = 0; col < xAnchors.length; col++) {
+    if (rawMatrix.some((row) => row[col] && row[col].trim().length > 0)) {
+      nonEmptyColIndices.push(col);
+    }
+  }
+  if (nonEmptyColIndices.length === xAnchors.length) {
+    return rawMatrix;
+  }
+  return rawMatrix.map((row) => nonEmptyColIndices.map((col) => row[col]));
 }
 
 /**
@@ -501,7 +539,7 @@ export async function convertPdfPagesToExcelBlob(
     xColumnTolerance = 18
   } = options;
 
-  const workbook = XLSX.utils.book_new();
+  const sheetsToWrite: SpreadsheetSheetInput[] = [];
   let firstSheetPreview: string[][] = [];
   let totalRowsCount = 0;
   let detectedColumnsCount = 0;
@@ -514,13 +552,12 @@ export async function convertPdfPagesToExcelBlob(
     totalRowsCount = matrix.length;
     detectedColumnsCount = matrix.reduce((max, r) => Math.max(max, r.length), 0);
 
-    const worksheet = XLSX.utils.aoa_to_sheet(matrix);
     const sName = 'Extracted_Data';
-    XLSX.utils.book_append_sheet(workbook, worksheet, sName);
+    sheetsToWrite.push({ sheetName: sName, rows: matrix });
     sheetNames.push(sName);
 
     if (outputFormat === 'csv') {
-      const csvString = XLSX.utils.sheet_to_csv(worksheet);
+      const csvString = matrixToCsvString(matrix);
       return {
         blob: new Blob(['\ufeff', csvString], { type: 'text/csv;charset=utf-8' }),
         previewGrid: firstSheetPreview,
@@ -540,16 +577,17 @@ export async function convertPdfPagesToExcelBlob(
         detectedColumnsCount,
         matrix.reduce((max, r) => Math.max(max, r.length), 0)
       );
-      const worksheet = XLSX.utils.aoa_to_sheet(matrix);
       const sName = `Page_${pageIdx + 1}`;
-      XLSX.utils.book_append_sheet(workbook, worksheet, sName);
+      sheetsToWrite.push({ sheetName: sName, rows: matrix });
       sheetNames.push(sName);
     });
   }
 
-  const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
+  const excelBytes = await writeXlsxBuffer(sheetsToWrite);
+  const excelCopy = new Uint8Array(excelBytes.byteLength);
+  excelCopy.set(excelBytes);
   return {
-    blob: new Blob([excelBuffer], {
+    blob: new Blob([excelCopy], {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     }),
     previewGrid: firstSheetPreview,
@@ -1314,46 +1352,16 @@ export interface ParsedExcelSheet {
 }
 
 /**
- * Parses an Excel (.xlsx / .xls) or CSV ArrayBuffer into sheets of string matrices.
+ * Parses an Excel (.xlsx) or CSV ArrayBuffer into sheets of string matrices.
  */
-export function parseExcelWorkbook(buffer: ArrayBuffer | Uint8Array): ParsedExcelSheet[] {
-  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  // Check if file is binary ZIP (.xlsx: PK\x03\x04) or OLE2 (.xls: \xD0\xCF\x11\xE0)
-  const isZipOrOle =
-    (bytes.length >= 4 &&
-      bytes[0] === 0x50 &&
-      bytes[1] === 0x4b &&
-      bytes[2] === 0x03 &&
-      bytes[3] === 0x04) ||
-    (bytes.length >= 4 &&
-      bytes[0] === 0xd0 &&
-      bytes[1] === 0xcf &&
-      bytes[2] === 0x11 &&
-      bytes[3] === 0xe0);
-
-  let workbook: XLSX.WorkBook;
-  if (!isZipOrOle) {
-    // Decode plain CSV/TSV text explicitly as UTF-8 so Romanian (ă, ș, ț) and German (ä, ö, ü, ß) never corrupt
-    const utf8Text = new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
-    workbook = XLSX.read(utf8Text, { type: 'string' });
-  } else {
-    workbook = XLSX.read(bytes, { type: 'array', codepage: 65001 });
-  }
-
-  const sheets: ParsedExcelSheet[] = [];
-
-  for (const sheetName of workbook.SheetNames) {
-    const sheet = workbook.Sheets[sheetName];
-    const rawRows: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
-    const rows = rawRows
+export async function parseExcelWorkbook(buffer: ArrayBuffer | Uint8Array): Promise<ParsedExcelSheet[]> {
+  const parsed = await parseXlsxOrCsvBuffer(buffer);
+  return parsed.map((sheet) => ({
+    sheetName: sheet.sheetName,
+    rows: sheet.rows
       .filter((r) => Array.isArray(r) && r.some((cell) => String(cell ?? '').trim().length > 0))
-      .map((r) => r.map((cell) => String(cell ?? '').trim()));
-    if (rows.length > 0) {
-      sheets.push({ sheetName, rows });
-    }
-  }
-
-  return sheets;
+      .map((r) => r.map((cell) => String(cell ?? '').trim())),
+  })).filter((s) => s.rows.length > 0);
 }
 
 /**
@@ -2330,11 +2338,11 @@ export function buildSamplePdfPages(): PdfPageDescriptor[] {
     { text: '3. Executive Audit Certification', x: 48, y: 92, width: 250, fontSize: 13.5, fontName: 'Helvetica-Bold', isBold: true },
     { text: 'Document integrity verified using spatial X/Y coordinate clustering and deterministic OpenXML packaging.', x: 48, y: 126, width: 470, fontSize: 10.5, fontName: 'Helvetica' },
     { text: 'Audit Control ID', x: 48, y: 166, width: 100, fontSize: 10, fontName: 'Helvetica-Bold', isBold: true },
-    { text: 'Verification Standard', x: 200, y: 166, width: 130, fontSize: 10, fontName: 'Helvetica-Bold', isBold: true },
-    { text: 'Compliance Result', x: 390, y: 166, width: 110, fontSize: 10, fontName: 'Helvetica-Bold', isBold: true },
+    { text: 'Verification Standard', x: 180, y: 166, width: 130, fontSize: 10, fontName: 'Helvetica-Bold', isBold: true },
+    { text: 'Compliance Result', x: 398, y: 166, width: 110, fontSize: 10, fontName: 'Helvetica-Bold', isBold: true },
     { text: 'ISO-27001-LOCAL', x: 48, y: 190, width: 100, fontSize: 10, fontName: 'Helvetica' },
-    { text: 'Zero-Server Browser Sandbox', x: 200, y: 190, width: 150, fontSize: 10, fontName: 'Helvetica' },
-    { text: 'PASSED (100%)', x: 390, y: 190, width: 95, fontSize: 10, fontName: 'Helvetica' }
+    { text: 'Zero-Server Browser Sandbox', x: 180, y: 190, width: 150, fontSize: 10, fontName: 'Helvetica' },
+    { text: 'PASSED (100%)', x: 398, y: 190, width: 95, fontSize: 10, fontName: 'Helvetica' }
   ];
 
   return [
