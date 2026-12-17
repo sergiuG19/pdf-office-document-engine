@@ -7,6 +7,9 @@ import {
   formatSelectedPagesToRange,
   clusterPositionedItemsIntoRows,
   alignRowsIntoColumns,
+  analyzeSpatialRowsDiagnostics,
+  extractSpatialRowsWithDiagnostics,
+  summarizeDocumentDiagnostics,
   convertPdfPagesToExcelBlob,
   convertPdfRowsToWordDocxBlob,
   parseDocxArchive,
@@ -171,5 +174,55 @@ describe('pdf-office-document-engine core suite', () => {
       documentTitle: 'Invoice',
     });
     assert.ok(htmlPdf.pageCount >= 1 && htmlPdf.protectedElementsCount >= 3);
+  });
+
+  test('reports explicit extracted / partial / needs-ocr diagnostics and warning counts', async () => {
+    const samplePages = buildSamplePdfPages();
+    const cleanDoc = summarizeDocumentDiagnostics(
+      samplePages.map((p) => ({
+        pageNumber: p.pageNumber,
+        ...analyzeSpatialRowsDiagnostics(p.rows, 18, p.pageNumber),
+      }))
+    );
+    assert.equal(cleanDoc.status, 'extracted');
+    assert.equal(cleanDoc.warningCount, 0);
+    assert.deepEqual(cleanDoc.pagesNeedingOcr, []);
+
+    const scanDiag = await extractSpatialRowsWithDiagnostics(
+      {
+        getViewport: () => ({ width: 595, height: 842 }),
+        getTextContent: async () => ({ items: [] }),
+      },
+      { pageNumber: 2 }
+    );
+    assert.equal(scanDiag.status, 'needs-ocr');
+    assert.equal(scanDiag.warningCount, 1);
+    assert.equal(scanDiag.warnings[0].code, 'ZERO_TEXT_LAYER');
+
+    const statuteRows = clusterPositionedItemsIntoRows(
+      [
+        { text: 'Public Law 115-184', x: 96, y: 100, width: 180, fontSize: 12, fontName: 'Times-Bold' },
+        { text: 'Oct. 31, 2018', x: 470, y: 100, width: 65, fontSize: 9, fontName: 'Times-Roman' },
+        { text: 'An Act to amend title 38, United States Code.', x: 96, y: 130, width: 320, fontSize: 10, fontName: 'Times-Roman' },
+        { text: 'Be it enacted by the Senate and House of Representatives', x: 96, y: 155, width: 330, fontSize: 10, fontName: 'Times-Roman' },
+        { text: 'of the United States of America in Congress assembled,', x: 96, y: 180, width: 330, fontSize: 10, fontName: 'Times-Roman' },
+        { text: 'SECTION 1. SHORT TITLE.', x: 96, y: 205, width: 190, fontSize: 10, fontName: 'Times-Bold' },
+        { text: 'This Act may be cited as the Veterans Care Act.', x: 96, y: 230, width: 310, fontSize: 10, fontName: 'Times-Roman' },
+        { text: 'SECTION 2. EFFECTIVE DATE.', x: 96, y: 255, width: 200, fontSize: 10, fontName: 'Times-Bold' },
+      ],
+      3.5
+    );
+    const partialDiag = analyzeSpatialRowsDiagnostics(statuteRows, 18, 1);
+    assert.equal(partialDiag.status, 'partial');
+    assert.equal(partialDiag.warningCount, 1);
+    assert.equal(partialDiag.warnings[0].code, 'SPARSE_MARGIN_COLUMN');
+
+    const mixedDoc = summarizeDocumentDiagnostics([
+      { pageNumber: 1, ...analyzeSpatialRowsDiagnostics(samplePages[0].rows, 18, 1) },
+      { pageNumber: 2, ...scanDiag },
+    ]);
+    assert.equal(mixedDoc.status, 'partial');
+    assert.deepEqual(mixedDoc.pagesNeedingOcr, [2]);
+    assert.equal(mixedDoc.warningCount, 1);
   });
 });

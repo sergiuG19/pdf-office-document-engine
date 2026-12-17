@@ -17,6 +17,7 @@ npm install pdfjs-dist
 ## Features
 
 - **Spatial X/Y Coordinate Table Clustering:** Groups raw positioned PDF text items into horizontal baselines (`clusterPositionedItemsIntoRows`) and aligns vertical columns (`alignRowsIntoColumns`).
+- **Explicit Extraction Diagnostics (`v1.2.0+`):** Classifies each page as `'extracted' | 'partial' | 'needs-ocr'` with structured warnings (`ZERO_TEXT_LAYER`, `LOW_TEXT_DENSITY`, `SPARSE_MARGIN_COLUMN`) via `extractSpatialRowsWithDiagnostics` and `summarizeDocumentDiagnostics` so pipelines never silently index image-only scans as empty text.
 - **PDF ⇄ Excel (`.xlsx` / `.csv`):** Generates multi-sheet or merged workbooks (`convertPdfPagesToExcelBlob`) and compiles wide spreadsheets back into auto-scaled Landscape PDFs (`convertExcelSheetsToPdfBytes`).
 - **PDF ⇄ Word (`.docx`):** Synthesizes valid OpenXML `.docx` archives with heading/table reconstruction (`convertPdfRowsToWordDocxBlob`), parses `.docx` archives (`parseDocxArchive`), and writes vector PDFs (`convertWordBlocksToPdfBytes`) with full diacritic support.
 - **PDF ⇄ PowerPoint (`.pptx`):** Generates 16:9 OpenXML slide decks (`convertPdfPagesToPptxBlob`), parses `.pptx` (`parsePptxArchive`), and compiles 3-Up Handout PDFs (`convertPptSlidesToPdfBytes`).
@@ -57,6 +58,33 @@ const { blob: xlsxBlob } = await convertPdfPagesToExcelBlob(pageRows, {
   outputFormat: 'xlsx',
   xColumnTolerance: 18,
 });
+```
+
+### Per-Page Extraction Diagnostics (`extracted` | `partial` | `needs-ocr`)
+
+In automated ingestion pipelines, an image-only scan returning 0 characters should be routed to OCR rather than silently indexed as empty:
+
+```ts
+import {
+  extractSpatialRowsWithDiagnostics,
+  summarizeDocumentDiagnostics,
+} from 'pdf-office-document-engine';
+
+const pageResults = [];
+for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+  const page = await pdf.getPage(pageNum);
+  const diag = await extractSpatialRowsWithDiagnostics(page, {
+    yTolerance: 3.5,
+    xColumnTolerance: 18,
+    pageNumber: pageNum,
+  });
+  pageResults.push({ pageNumber: pageNum, ...diag });
+}
+
+const summary = summarizeDocumentDiagnostics(pageResults);
+// summary.status -> 'extracted' | 'partial' | 'needs-ocr'
+// summary.pagesNeedingOcr -> e.g. [2, 5] (route only scanned pages to OCR)
+// summary.warnings -> ZERO_TEXT_LAYER / LOW_TEXT_DENSITY / SPARSE_MARGIN_COLUMN
 ```
 
 ### Quick Test With Built-In Sample Pages (No `pdfjs-dist` Required)

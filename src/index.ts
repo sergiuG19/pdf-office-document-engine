@@ -38,6 +38,61 @@ export interface ReconstructedRow {
   cells: PositionedTextItem[];
 }
 
+export type PageExtractionStatus = 'extracted' | 'partial' | 'needs-ocr';
+
+export type ExtractionWarningCode =
+  | 'ZERO_TEXT_LAYER'
+  | 'LOW_TEXT_DENSITY'
+  | 'SPARSE_MARGIN_COLUMN';
+
+export interface ExtractionWarning {
+  code: ExtractionWarningCode;
+  message: string;
+  pageNumber?: number;
+  columnIndex?: number;
+}
+
+export interface PageExtractionDiagnostics {
+  status: PageExtractionStatus;
+  rows: ReconstructedRow[];
+  matrix: string[][];
+  charCount: number;
+  alphanumericCount: number;
+  warnings: ExtractionWarning[];
+  warningCount: number;
+}
+
+export interface DocumentExtractionDiagnostics {
+  status: PageExtractionStatus;
+  pages: (PageExtractionDiagnostics & { pageNumber: number })[];
+  pagesNeedingOcr: number[];
+  totalCharCount: number;
+  warnings: ExtractionWarning[];
+  warningCount: number;
+}
+
+/**
+ * Minimal structural interface matching a pdfjs-dist `PDFPageProxy` instance.
+ * Compatible with `pdfjs-dist` v4 / v5 / v6 without requiring a hard compile-time dependency.
+ */
+export interface PdfPageProxyLike {
+  rotate?: number;
+  getViewport(params: { scale: number; rotation?: number }): { width: number; height: number };
+  getTextContent(): Promise<{
+    items: Array<{
+      str?: string;
+      transform?: number[];
+      width?: number;
+      height?: number;
+      fontName?: string;
+    }>;
+  }>;
+  render?(params: {
+    canvasContext: CanvasRenderingContext2D;
+    viewport: { width: number; height: number };
+  }): { promise: Promise<void> };
+}
+
 export interface PdfPageDescriptor {
   pageNumber: number; // 1-based
   widthPt: number;
@@ -278,27 +333,6 @@ export function clusterPositionedItemsIntoRows(
 /**
  * Extracts and spatially clusters text items from a `pdfjs-dist` PDFPageProxy object.
  */
-/**
- * Minimal structural interface matching a pdfjs-dist `PDFPageProxy` instance.
- * Compatible with `pdfjs-dist` v4 / v5 / v6 without requiring a hard compile-time dependency.
- */
-export interface PdfPageProxyLike {
-  getViewport(params: { scale: number }): { width: number; height: number };
-  getTextContent(): Promise<{
-    items: Array<{
-      str?: string;
-      transform?: number[];
-      width?: number;
-      height?: number;
-      fontName?: string;
-    }>;
-  }>;
-  render?(params: {
-    canvasContext: CanvasRenderingContext2D;
-    viewport: { width: number; height: number };
-  }): { promise: Promise<void> };
-}
-
 export async function extractSpatialRowsFromPdfPage(
   pdfPage: PdfPageProxyLike,
   yTolerance: number = 3.5
@@ -307,8 +341,8 @@ export async function extractSpatialRowsFromPdfPage(
   const viewport = pdfPage.getViewport({ scale: 1.0 });
 
   const items: PositionedTextItem[] = (textContent.items || [])
-    .filter((item: any) => item && item.str && item.str.trim().length > 0)
-    .map((item: any) => {
+    .filter((item) => Boolean(item && typeof item.str === 'string' && item.str.trim().length > 0))
+    .map((item) => {
       const transform = item.transform || [11, 0, 0, 11, 0, 0];
       const x = Math.round(transform[4] * 10) / 10;
       const y = Math.round((viewport.height - transform[5]) * 10) / 10;
@@ -316,7 +350,7 @@ export async function extractSpatialRowsFromPdfPage(
       const fontName = String(item.fontName || '');
 
       return {
-        text: item.str.trim(),
+        text: (item.str || '').trim(),
         x,
         y,
         width: item.width || 0,
@@ -331,15 +365,172 @@ export async function extractSpatialRowsFromPdfPage(
 }
 
 /**
+ * Evaluates reconstructed spatial rows and column alignment to emit explicit per-page
+ * production diagnostics (`extracted` | `partial` | `needs-ocr`) and structured warnings
+ * so automated pipelines never treat image-only scans or margin-note splits as silent successes.
+ */
+export function analyzeSpatialRowsDiagnostics(
+  rows: ReconstructedRow[],
+  xColumnTolerance: number = 18,
+  pageNumber?: number
+): PageExtractionDiagnostics {
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const matrix = alignRowsIntoColumns(safeRows, xColumnTolerance);
+  const warnings: ExtractionWarning[] = [];
+
+  let charCount = 0;
+  let alphanumericCount = 0;
+
+  for (const row of safeRows) {
+    for (const cell of row.cells) {
+      const trimmed = (cell.text || '').trim();
+      charCount += trimmed.length;
+      const alnum = trimmed.match(/[\p{L}\p{N}]/gu);
+      if (alnum) alphanumericCount += alnum.length;
+    }
+  }
+
+  if (safeRows.length === 0 || charCount === 0) {
+    warnings.push({
+      code: 'ZERO_TEXT_LAYER',
+      message:
+        'Page returned 0 extracted characters. This is likely an image-only scan or vector-outlined page that requires OCR.',
+      ...(pageNumber !== undefined ? { pageNumber } : {})
+    });
+    return {
+      status: 'needs-ocr',
+      rows: safeRows,
+      matrix,
+      charCount: 0,
+      alphanumericCount: 0,
+      warnings,
+      warningCount: warnings.length
+    };
+  }
+
+  if (alphanumericCount === 0) {
+    warnings.push({
+      code: 'LOW_TEXT_DENSITY',
+      message:
+        'Page text stream contained only punctuation or symbols with zero alphanumeric characters; OCR is recommended.',
+      ...(pageNumber !== undefined ? { pageNumber } : {})
+    });
+    return {
+      status: 'needs-ocr',
+      rows: safeRows,
+      matrix,
+      charCount,
+      alphanumericCount: 0,
+      warnings,
+      warningCount: warnings.length
+    };
+  }
+
+  // Flag outer edge columns populated on very few rows (typical signature of side-margin notes
+  // or gutter annotations getting bucketed into table cells alongside body/title text).
+  const rowCount = matrix.length;
+  const colCount = matrix.reduce((max, r) => Math.max(max, r.length), 0);
+  if (rowCount >= 5 && colCount >= 2) {
+    const edgeCols = colCount === 2 ? [0, 1] : [0, colCount - 1];
+    for (const colIdx of edgeCols) {
+      const populatedCells = matrix
+        .map((r) => (r[colIdx] || '').trim())
+        .filter((val) => val.length > 0);
+      const fillRatio = populatedCells.length / rowCount;
+      const avgLen =
+        populatedCells.length > 0
+          ? populatedCells.reduce((sum, v) => sum + v.length, 0) / populatedCells.length
+          : 0;
+      if (populatedCells.length > 0 && populatedCells.length <= 2 && fillRatio <= 0.15 && avgLen <= 28) {
+        warnings.push({
+          code: 'SPARSE_MARGIN_COLUMN',
+          message: `Outer column ${colIdx + 1} is populated on only ${populatedCells.length}/${rowCount} rows (avg ${Math.round(avgLen)} chars), which may indicate side-margin annotations split into table cells.`,
+          ...(pageNumber !== undefined ? { pageNumber } : {}),
+          columnIndex: colIdx
+        });
+      }
+    }
+  }
+
+  return {
+    status: warnings.length > 0 ? 'partial' : 'extracted',
+    rows: safeRows,
+    matrix,
+    charCount,
+    alphanumericCount,
+    warnings,
+    warningCount: warnings.length
+  };
+}
+
+/**
+ * Extracts spatial rows from a `pdfjs-dist` PDFPageProxy and returns explicit extraction
+ * status (`extracted` | `partial` | `needs-ocr`), aligned column matrix, and warnings.
+ */
+export async function extractSpatialRowsWithDiagnostics(
+  pdfPage: PdfPageProxyLike,
+  options: {
+    yTolerance?: number;
+    xColumnTolerance?: number;
+    pageNumber?: number;
+  } = {}
+): Promise<PageExtractionDiagnostics> {
+  const { yTolerance = 3.5, xColumnTolerance = 18, pageNumber } = options;
+  const rows = await extractSpatialRowsFromPdfPage(pdfPage, yTolerance);
+  return analyzeSpatialRowsDiagnostics(rows, xColumnTolerance, pageNumber);
+}
+
+/**
+ * Aggregates per-page extraction diagnostics into a single document-level routing summary
+ * (`status`, `pagesNeedingOcr`, `warnings`, `warningCount`).
+ */
+export function summarizeDocumentDiagnostics(
+  pages: (PageExtractionDiagnostics & { pageNumber: number })[]
+): DocumentExtractionDiagnostics {
+  const pagesNeedingOcr: number[] = [];
+  const warnings: ExtractionWarning[] = [];
+  let totalCharCount = 0;
+
+  for (const page of pages) {
+    totalCharCount += page.charCount;
+    if (page.status === 'needs-ocr') {
+      pagesNeedingOcr.push(page.pageNumber);
+    }
+    for (const w of page.warnings) {
+      warnings.push(w.pageNumber !== undefined ? w : { ...w, pageNumber: page.pageNumber });
+    }
+  }
+
+  let status: PageExtractionStatus = 'extracted';
+  if (pages.length === 0 || pagesNeedingOcr.length === pages.length) {
+    status = 'needs-ocr';
+  } else if (pagesNeedingOcr.length > 0 || warnings.length > 0) {
+    status = 'partial';
+  }
+
+  return {
+    status,
+    pages,
+    pagesNeedingOcr,
+    totalCharCount,
+    warnings,
+    warningCount: warnings.length
+  };
+}
+
+/**
  * Renders a `pdfjs-dist` PDFPageProxy into a JPEG Data URL at the chosen DPI (72, 150, 300)
  * and rotation (0, 90, 180, 270).
  */
 export async function renderPdfPageToJpgDataUrl(
-  pdfPage: any,
+  pdfPage: PdfPageProxyLike,
   dpi: 72 | 150 | 300 = 150,
   jpegQuality: number = 0.92,
   rotationDegrees: 0 | 90 | 180 | 270 = 0
 ): Promise<{ dataUrl: string; width: number; height: number }> {
+  if (!pdfPage.render) {
+    throw new Error('pdfPage.render is not available on this PdfPageProxyLike object.');
+  }
   const scale = dpi / 72;
   const baseRotation = (pdfPage.rotate || 0) + rotationDegrees;
   const viewport = pdfPage.getViewport({ scale, rotation: baseRotation % 360 });
